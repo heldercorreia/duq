@@ -38,11 +38,7 @@ Notes:
   - Specify only one of -B, -K, -M, -G, or -T options.
   - Cannot combine -f and -d options.";
 
-pub(crate) const VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION_MAJOR"),
-    ".",
-    env!("CARGO_PKG_VERSION_MINOR")
-);
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum EntryFilter {

@@ -124,7 +124,7 @@ fn formats_sizes_across_unit_boundaries() {
 #[test]
 fn handles_help_version_and_conflicting_flags() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.stdout(&["--version"]), b"1.0\n");
+    assert_eq!(fixture.stdout(&["--version"]), b"1.1.0\n");
     let help = fixture.stdout(&["-h"]);
     assert!(help.starts_with(format!("Usage: {DUQ} [OPTION] [TARGET]\n").as_bytes()));
 
