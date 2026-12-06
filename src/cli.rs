@@ -3,13 +3,14 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-const LONG_OPTIONS: [(&[u8], u8); 11] = [
+const LONG_OPTIONS: [(&[u8], u8); 12] = [
     (b"help", b'h'),
     (b"version", b'v'),
     (b"units", b'u'),
     (b"reverse", b'r'),
     (b"files-only", b'f'),
     (b"directories-only", b'd'),
+    (b"max-lines", b'n'),
     (b"bytes", b'B'),
     (b"kilobytes", b'K'),
     (b"megabytes", b'M'),
@@ -28,6 +29,7 @@ Options:
   -r, --reverse           Reverse sorting order (display from largest to smallest).
   -f, --files-only        Discard directories; consider only files and symlinks.
   -d, --directories-only  Discard files and symlinks; consider only directories.
+  -n <N>, --max-lines <N> Print up to N largest entries (smallest with -r), plus the total.
   -B <N>, --bytes <N>     Filter out entries smaller than N Bytes.
   -K <X>, --kilobytes <X> Filter out entries smaller than X Kilobytes.
   -M <X>, --megabytes <X> Filter out entries smaller than X Megabytes.
@@ -51,6 +53,7 @@ pub(crate) enum EntryFilter {
 #[derive(Default)]
 pub(crate) struct Options {
     pub(crate) filter: EntryFilter,
+    pub(crate) max_lines: Option<usize>,
     pub(crate) minimum_size: Option<u64>,
     pub(crate) reverse: bool,
     pub(crate) units: bool,
@@ -113,7 +116,8 @@ pub(crate) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command,
         };
 
         while let Some((&flag, rest)) = flags.split_first() {
-            if let Some(power) = unit_power(flag) {
+            let power = unit_power(flag);
+            if power.is_some() || flag == b'n' {
                 let attached = match long {
                     Some((_, value)) => value,
                     None if !rest.is_empty() => Some(rest),
@@ -123,7 +127,21 @@ pub(crate) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command,
                     .map(|bytes| OsStr::from_bytes(bytes).to_os_string())
                     .or_else(|| args.next())
                     .ok_or_else(|| missing_value(flag, long.map(|(name, _)| name)))?;
-                options.set_minimum(flag, power, &value)?;
+                if let Some(power) = power {
+                    options.set_minimum(flag, power, &value)?;
+                } else {
+                    options.max_lines = Some(
+                        value
+                            .to_str()
+                            .and_then(|text| text.parse().ok())
+                            .ok_or_else(|| {
+                                ParseError::Usage(format!(
+                                    "invalid value for --max-lines: '{}'",
+                                    value.to_string_lossy()
+                                ))
+                            })?,
+                    );
+                }
                 break;
             }
             if let Some((name, Some(_))) = long {

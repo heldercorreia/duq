@@ -88,6 +88,28 @@ fn lists_nested_sizes_and_root_files_in_the_current_format() {
 }
 
 #[test]
+fn limits_sorted_entries_and_keeps_the_filtered_total() {
+    let fixture = Fixture::new();
+    fixture.file("small", 1);
+    fixture.file("medium", 20);
+    fixture.file("large", 30);
+
+    assert_eq!(
+        fixture.stdout(&["--max-lines=2"]),
+        b"20 medium\n30 large\n51 total\n"
+    );
+    assert_eq!(
+        fixture.stdout(&["-rn2"]),
+        b"20 medium\n 1 small\n51 total\n"
+    );
+    assert_eq!(fixture.stdout(&["-rn1", "-B20"]), b"20 medium\n50 total\n");
+    assert_eq!(fixture.stdout(&["-n", "0"]), b"51 total\n");
+    assert_eq!(fixture.stdout(&["-n", "10"]), fixture.stdout(&[]));
+    assert_eq!(fixture.run(&["--max-lines=-1"]).status.code(), Some(1));
+    assert_eq!(fixture.run(&["-n"]).status.code(), Some(1));
+}
+
+#[test]
 fn handles_a_single_target_and_empty_results() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.path().join("empty")).unwrap();

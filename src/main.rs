@@ -61,6 +61,10 @@ fn print_entries(mut entries: Vec<Entry>, options: &Options) -> io::Result<()> {
 
     let total = entries.iter().map(|entry| entry.size).sum();
     let total = format_size(total, options.units);
+    let entries = match options.max_lines {
+        Some(max_lines) => &entries[entries.len().saturating_sub(max_lines)..],
+        None => &entries[..],
+    };
     let sizes: Vec<_> = entries
         .iter()
         .map(|entry| format_size(entry.size, options.units))

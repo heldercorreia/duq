@@ -13,7 +13,8 @@ the `-B`, `-K`, `-M`, `-G`, or `-T` options.
 - **Human-Readable Sizes**: In unit mode, sizes are formatted without trailing
 zeros and no space between the number and the unit (e.g., `270M`, `1.234G`).
 - **Sorted Output**: Entries are sorted from smallest to largest based on size.
-- **Total Size**: Adds the sizes of all listed entries. Each directory size
+- **Total Size**: Adds the sizes of all entries that pass the filters, including
+  any hidden by `--max-lines`. Each directory size
   includes the files and links in its subfolders.
 - **Flexible Targeting**: Can list entries for the current directory or a
 specified file/directory.
@@ -101,6 +102,7 @@ Options:
   -r, --reverse           Reverse sorting order (display from largest to smallest).
   -f, --files-only        Discard directories; consider only files and symlinks.
   -d, --directories-only  Discard files and symlinks; consider only directories.
+  -n <N>, --max-lines <N> Print up to N largest entries (smallest with -r), plus the total.
   -B <N>, --bytes <N>     Filter out entries smaller than N Bytes.
   -K <X>, --kilobytes <X> Filter out entries smaller than X Kilobytes.
   -M <X>, --megabytes <X> Filter out entries smaller than X Megabytes.
@@ -131,6 +133,12 @@ Notes:
 
   ```bash
   $ duq -u
+  ```
+
+- **Show up to 10 of the largest entries and the total:**
+
+  ```bash
+  $ duq --max-lines 10
   ```
 
 - **Filter out entries smaller than 500 Kilobytes:**
