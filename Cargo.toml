@@ -1,0 +1,10 @@
+[package]
+name = "duq"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "A command-line tool for querying disk usage"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

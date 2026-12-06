@@ -13,7 +13,8 @@ the `-B`, `-K`, `-M`, `-G`, or `-T` options.
 - **Human-Readable Sizes**: In unit mode, sizes are formatted without trailing
 zeros and no space between the number and the unit (e.g., `270M`, `1.234G`).
 - **Sorted Output**: Entries are sorted from smallest to largest based on size.
-- **Total Size**: Provides the total size of all listed entries.
+- **Total Size**: Adds the sizes of all listed entries. Each directory size
+  includes the files and links in its subfolders.
 - **Flexible Targeting**: Can list entries for the current directory or a
 specified file/directory.
 
@@ -163,81 +164,30 @@ Notes:
   $ duq -f
   ```
 
-## Installation
+## Build from Source
 
-### Dependencies
-
-- **CMake**: For configuring and generating the build files.
-- **GCC (GNU Compiler Collection)**: For compiling the source code.
-- **Make**: For building the project.
-- **POSIX-compliant Environment**: Unix-like operating systems (Linux, macOS, etc.).
-
-### Building from Source Using CMake
-
-#### **1. Clone the Repository**
+Build on a Unix-like system such as Linux or macOS with Rust 1.85 or later and
+Cargo. Clone the repository and build from its root.
 
 ```bash
 git clone https://github.com/heldercorreia/duq.git
-```
-
-#### **2. Navigate to the Project Directory**
-
-```bash
 cd duq
+cargo build --release --locked
 ```
 
-#### **3. Create a Build Directory and Run CMake**
+Run the built tool as `./target/release/duq`.
 
-```bash
-mkdir src/build
-cd src/build
-cmake ..
-```
+## Run Tests
 
-- Optionally, specify a custom install prefix:
+From the repository root, run `cargo test --locked`. Cargo builds the test
+binary and runs the CLI tests.
 
-  ```bash
-  cmake -DCMAKE_INSTALL_PREFIX=/custom/install/path ..
-  ```
+## Installation
 
-#### **4. Build the Program**
+To install `duq` in Cargo's `bin` directory, run this from the repository root.
 
-```bash
-make
-```
-
-#### **5. Install the Program**
-
-```bash
-sudo make install
-```
-
-- Omit `sudo` if installing to a user-writable directory.
-
-
-## Dependencies Installation
-
-### On Ubuntu/Debian
-
-Install CMake, GCC, and Make:
-
-```bash
-sudo apt update
-sudo apt install build-essential cmake
-```
-
-### On Fedora
-
-```bash
-sudo dnf install gcc make cmake
-```
-
-### On macOS
-
-Install [Homebrew](https://brew.sh/) if you haven't already, then:
-
-```bash
-brew install gcc cmake
+```sh
+cargo install --path . --locked
 ```
 
 ## License
@@ -254,16 +204,7 @@ changes or suggestions.
 
 ## Uninstallation
 
-Only one file is installed in the entire file system.
-If you need to uninstall `duq`, you can remove the installed executable:
-
-```bash
-sudo rm /usr/local/bin/duq
-```
-
-Or, if installed in a custom directory:
-
-```bash
-rm /custom/install/path/bin/duq
+```sh
+cargo uninstall duq
 ```
 
