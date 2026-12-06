@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -21,7 +22,7 @@ impl Buffer {
     pub(super) fn read_directory(
         &mut self,
         path: &Path,
-        children: &mut Vec<PathBuf>,
+        children: &mut VecDeque<PathBuf>,
     ) -> Option<u128> {
         let directory = OpenOptions::new()
             .read(true)
@@ -71,7 +72,7 @@ impl Buffer {
     }
 }
 
-fn entry_size(record: &[u8], parent: &Path, children: &mut Vec<PathBuf>) -> Option<u64> {
+fn entry_size(record: &[u8], parent: &Path, children: &mut VecDeque<PathBuf>) -> Option<u64> {
     // Each group starts with its length and five masks of the returned attributes.
     let common = u32::from_ne_bytes(field(record, 4)?);
     let file = u32::from_ne_bytes(field(record, 16)?);
@@ -102,14 +103,14 @@ fn entry_size(record: &[u8], parent: &Path, children: &mut Vec<PathBuf>) -> Opti
     }
     let path = parent.join(name);
     if kind == Some(VDIR) {
-        children.push(path);
+        children.push_back(path);
         return Some(0);
     }
 
     // Use lstat for links, special files, and entries with missing attributes.
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() => {
-            children.push(path);
+            children.push_back(path);
             Some(0)
         }
         Ok(metadata) => Some(metadata.len()),

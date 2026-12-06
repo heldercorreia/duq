@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -112,10 +113,10 @@ async fn scan_root(contents: RootContents, worker_count: usize) -> io::Result<Ve
     });
 
     let mut entries = Vec::with_capacity(contents.directories.len());
-    let mut pending = VecDeque::with_capacity(contents.directories.len());
+    let mut pending = Vec::with_capacity(contents.directories.len());
     for (index, path) in contents.directories {
         let name = path.file_name().unwrap_or_default().to_os_string();
-        pending.push_back(Directory {
+        pending.push(Directory {
             root: entries.len(),
             path,
         });
@@ -129,30 +130,44 @@ async fn scan_root(contents: RootContents, worker_count: usize) -> io::Result<Ve
 
     if !pending.is_empty() {
         let queue = Arc::new(DirectoryQueue {
+            available: AtomicUsize::new(pending.len()),
             state: Mutex::new(QueueState {
                 pending,
                 active: 0,
                 sizes: vec![0; entries.len()],
             }),
             ready: Condvar::new(),
+            share_limit: 2 * worker_count,
         });
         let mut workers = JoinSet::new();
         for _ in 0..worker_count {
             let queue = Arc::clone(&queue);
             workers.spawn_blocking(move || {
+                let mut local = VecDeque::new();
                 #[cfg(target_os = "macos")]
                 let mut buffer = macos::Buffer::new();
                 while let Some(mut job) = queue.next() {
-                    let path = &job.directory.path;
-                    let children = &mut job.children;
-                    #[cfg(target_os = "macos")]
-                    let size = buffer.read_directory(path, children).unwrap_or_else(|| {
-                        children.clear();
-                        read_directory(path, children)
-                    });
-                    #[cfg(not(target_os = "macos"))]
-                    let size = read_directory(path, children);
-                    job.size = size;
+                    loop {
+                        let path = &job.directory.path;
+                        #[cfg(target_os = "macos")]
+                        let size = {
+                            let previous = local.len();
+                            buffer.read_directory(path, &mut local).unwrap_or_else(|| {
+                                local.truncate(previous);
+                                read_directory(path, &mut local)
+                            })
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let size = read_directory(path, &mut local);
+                        job.size += size;
+
+                        // Stay near the directory just read and share older paths.
+                        let Some(child) = local.pop_back() else {
+                            break;
+                        };
+                        job.share(&mut local);
+                        job.directory.path = child;
+                    }
                 }
             });
         }
@@ -177,10 +192,12 @@ struct Directory {
 struct DirectoryQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
+    available: AtomicUsize,
+    share_limit: usize,
 }
 
 struct QueueState {
-    pending: VecDeque<Directory>,
+    pending: Vec<Directory>,
     active: usize,
     sizes: Vec<u128>,
 }
@@ -193,12 +210,12 @@ impl DirectoryQueue {
             .ready
             .wait_while(state, |state| state.pending.is_empty() && state.active > 0)
             .expect("directory queue lock poisoned");
-        let directory = state.pending.pop_front()?;
+        let directory = state.pending.pop()?;
+        self.available.store(state.pending.len(), Ordering::Relaxed);
         state.active += 1;
         Some(ActiveDirectory {
             queue: self,
             directory,
-            children: Vec::new(),
             size: 0,
         })
     }
@@ -207,34 +224,57 @@ impl DirectoryQueue {
 struct ActiveDirectory<'a> {
     queue: &'a DirectoryQueue,
     directory: Directory,
-    children: Vec<PathBuf>,
     size: u128,
 }
 
-impl Drop for ActiveDirectory<'_> {
-    fn drop(&mut self) {
-        // Publish children before marking the parent done, even as a worker unwinds.
+impl ActiveDirectory<'_> {
+    fn share(&self, local: &mut VecDeque<PathBuf>) {
+        // The atomic count avoids locking while the other workers have plenty to do.
+        // Recheck the capacity under the lock before publishing any paths.
+        if local.is_empty()
+            || self.queue.available.load(Ordering::Relaxed) >= self.queue.share_limit
+        {
+            return;
+        }
         let mut state = self
             .queue
             .state
             .lock()
             .expect("directory queue lock poisoned");
         let was_empty = state.pending.is_empty();
+        let spare = self.queue.share_limit.saturating_sub(state.pending.len());
+        let count = local.len().div_ceil(2).min(spare);
         state
             .pending
-            .extend(self.children.drain(..).map(|path| Directory {
+            .extend(local.drain(..count).map(|path| Directory {
                 root: self.directory.root,
                 path,
             }));
-        state.sizes[self.directory.root] += self.size;
-        state.active -= 1;
-        if was_empty && (state.active == 0 || !state.pending.is_empty()) {
+        self.queue
+            .available
+            .store(state.pending.len(), Ordering::Relaxed);
+        if was_empty {
             self.queue.ready.notify_all();
         }
     }
 }
 
-fn read_directory(path: &Path, directories: &mut Vec<PathBuf>) -> u128 {
+impl Drop for ActiveDirectory<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .expect("directory queue lock poisoned");
+        state.sizes[self.directory.root] += self.size;
+        state.active -= 1;
+        if state.active == 0 && state.pending.is_empty() {
+            self.queue.ready.notify_all();
+        }
+    }
+}
+
+fn read_directory(path: &Path, directories: &mut VecDeque<PathBuf>) -> u128 {
     let mut size = 0;
     let Ok(entries) = fs::read_dir(path) else {
         return size;
@@ -245,7 +285,7 @@ fn read_directory(path: &Path, directories: &mut Vec<PathBuf>) -> u128 {
             continue;
         };
         if metadata.is_dir() {
-            directories.push(entry.path());
+            directories.push_back(entry.path());
         } else {
             size += u128::from(metadata.len());
         }
