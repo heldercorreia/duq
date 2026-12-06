@@ -17,6 +17,7 @@ mod macos;
 
 const MAX_DIRECTORY_WORKERS: usize = 24;
 const DEFAULT_PARALLELISM: usize = 4;
+const MIN_FILES_PER_BATCH: usize = 1024;
 
 pub(crate) struct Entry {
     pub(crate) index: usize,
@@ -72,9 +73,12 @@ pub(crate) fn list(target: &Path, filter: EntryFilter) -> Result<Vec<Entry>, Str
         .build()
         .map_err(|error| format!("cannot start a scan: {error}"))?;
 
-    runtime
-        .block_on(scan_root(contents, workers))
-        .map_err(|error| format!("cannot scan directory '{}': {error}", target.display()))
+    let entries = if contents.directories.is_empty() && contents.files.len() > MIN_FILES_PER_BATCH {
+        runtime.block_on(scan_file_batches(contents.files, workers))
+    } else {
+        runtime.block_on(scan_root(contents, workers))
+    };
+    entries.map_err(|error| format!("cannot scan directory '{}': {error}", target.display()))
 }
 
 #[derive(Default)]
@@ -101,16 +105,7 @@ fn read_root(target: &Path, filter: EntryFilter) -> io::Result<RootContents> {
 }
 
 async fn scan_root(contents: RootContents, worker_count: usize) -> io::Result<Vec<Entry>> {
-    let files = tokio::task::spawn_blocking(move || {
-        contents
-            .files
-            .into_iter()
-            .filter_map(|(index, path)| {
-                let metadata = fs::symlink_metadata(&path).ok()?;
-                Entry::from_file(index, &path, metadata)
-            })
-            .collect::<Vec<_>>()
-    });
+    let files = tokio::task::spawn_blocking(move || read_root_files(contents.files));
 
     let mut entries = Vec::with_capacity(contents.directories.len());
     let mut pending = Vec::with_capacity(contents.directories.len());
@@ -182,6 +177,35 @@ async fn scan_root(contents: RootContents, worker_count: usize) -> io::Result<Ve
 
     entries.extend(files.await?);
     Ok(entries)
+}
+
+async fn scan_file_batches(
+    mut files: Vec<(usize, PathBuf)>,
+    worker_count: usize,
+) -> io::Result<Vec<Entry>> {
+    let batch_size = files.len().div_ceil(worker_count).max(MIN_FILES_PER_BATCH);
+    let mut jobs = JoinSet::new();
+    while files.len() > batch_size {
+        let batch = files.split_off(files.len() - batch_size);
+        jobs.spawn_blocking(move || read_root_files(batch));
+    }
+    jobs.spawn_blocking(move || read_root_files(files));
+
+    let mut entries = Vec::new();
+    while let Some(result) = jobs.join_next().await {
+        entries.extend(result?);
+    }
+    Ok(entries)
+}
+
+fn read_root_files(files: Vec<(usize, PathBuf)>) -> Vec<Entry> {
+    files
+        .into_iter()
+        .filter_map(|(index, path)| {
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            Entry::from_file(index, &path, metadata)
+        })
+        .collect()
 }
 
 struct Directory {

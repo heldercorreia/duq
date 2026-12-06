@@ -190,3 +190,21 @@ fn keeps_equal_sizes_in_root_directory_order() {
     assert_eq!(fixture.stdout(&[]), expected.as_bytes());
     assert_eq!(fixture.stdout(&["-r"]), expected.as_bytes());
 }
+
+#[test]
+fn keeps_equal_sizes_in_order_across_root_file_batches() {
+    let fixture = Fixture::new();
+    for index in 0..2050 {
+        fixture.file(&format!("file-{index:04}"), 4);
+    }
+
+    let mut expected = String::new();
+    for entry in fs::read_dir(fixture.path()).unwrap() {
+        let entry = entry.unwrap();
+        expected.push_str("   4 ");
+        expected.push_str(&entry.file_name().to_string_lossy());
+        expected.push('\n');
+    }
+    expected.push_str("8200 total\n");
+    assert_eq!(fixture.stdout(&["--files-only"]), expected.as_bytes());
+}
