@@ -1,15 +1,21 @@
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use tokio::runtime::Builder;
-use tokio::task::{self, JoinError, JoinSet};
+use tokio::task::JoinSet;
 
 use crate::cli::EntryFilter;
 
-// Bound the number of open directory streams and concurrent metadata calls.
-const IO_THREADS: usize = 16;
+#[cfg(target_os = "macos")]
+mod macos;
+
+const MAX_DIRECTORY_WORKERS: usize = 24;
+const DEFAULT_PARALLELISM: usize = 4;
 
 pub(crate) struct Entry {
     pub(crate) index: usize,
@@ -55,14 +61,18 @@ pub(crate) fn list(target: &Path, filter: EntryFilter) -> Result<Vec<Entry>, Str
 
     let contents = read_root(target, filter)
         .map_err(|error| format!("cannot open directory '{}': {error}", target.display()))?;
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(IO_THREADS)
+    // Filesystem calls can block, so allow two workers per available logical CPU.
+    let workers = thread::available_parallelism()
+        .map_or(DEFAULT_PARALLELISM, usize::from)
+        .saturating_mul(2)
+        .min(MAX_DIRECTORY_WORKERS);
+    let runtime = Builder::new_current_thread()
+        .max_blocking_threads(workers + 1)
         .build()
         .map_err(|error| format!("cannot start a scan: {error}"))?;
 
     runtime
-        .block_on(scan_root(contents))
+        .block_on(scan_root(contents, workers))
         .map_err(|error| format!("cannot scan directory '{}': {error}", target.display()))
 }
 
@@ -89,70 +99,145 @@ fn read_root(target: &Path, filter: EntryFilter) -> io::Result<RootContents> {
     Ok(contents)
 }
 
-async fn scan_root(contents: RootContents) -> io::Result<Vec<Entry>> {
-    let files = task::spawn(read_root_files(contents.files));
-    let mut directories = JoinSet::new();
-    for (index, path) in contents.directories {
-        directories.spawn(async move {
-            let name = path.file_name().unwrap_or_default().to_os_string();
-            let size = directory_size(path).await?;
-            Ok::<_, io::Error>(Entry {
-                index,
-                name,
-                kind: EntryKind::Directory,
-                size,
-            })
-        });
-    }
-
-    let mut entries = files.await??;
-    while let Some(result) = directories.join_next().await {
-        entries.push(result??);
-    }
-
-    Ok(entries)
-}
-
-async fn read_root_files(files: Vec<(usize, PathBuf)>) -> Result<Vec<Entry>, JoinError> {
-    task::spawn_blocking(move || {
-        files
+async fn scan_root(contents: RootContents, worker_count: usize) -> io::Result<Vec<Entry>> {
+    let files = tokio::task::spawn_blocking(move || {
+        contents
+            .files
             .into_iter()
             .filter_map(|(index, path)| {
                 let metadata = fs::symlink_metadata(&path).ok()?;
                 Entry::from_file(index, &path, metadata)
             })
-            .collect()
-    })
-    .await
-}
+            .collect::<Vec<_>>()
+    });
 
-// Keep the spawn outside the recursive future so the compiler can prove it is Send.
-fn spawn_directory(tasks: &mut JoinSet<io::Result<u128>>, path: PathBuf) {
-    tasks.spawn(directory_size(path));
-}
-
-async fn directory_size(path: PathBuf) -> io::Result<u128> {
-    // Batch metadata reads and close the directory stream before awaiting any children.
-    let (mut size, directories) = task::spawn_blocking(move || read_directory(&path)).await?;
-    if directories.is_empty() {
-        return Ok(size);
+    let mut entries = Vec::with_capacity(contents.directories.len());
+    let mut pending = VecDeque::with_capacity(contents.directories.len());
+    for (index, path) in contents.directories {
+        let name = path.file_name().unwrap_or_default().to_os_string();
+        pending.push_back(Directory {
+            root: entries.len(),
+            path,
+        });
+        entries.push(Entry {
+            index,
+            name,
+            kind: EntryKind::Directory,
+            size: 0,
+        });
     }
 
-    let mut children = JoinSet::new();
-    for path in directories {
-        spawn_directory(&mut children, path);
+    if !pending.is_empty() {
+        let queue = Arc::new(DirectoryQueue {
+            state: Mutex::new(QueueState {
+                pending,
+                active: 0,
+                sizes: vec![0; entries.len()],
+            }),
+            ready: Condvar::new(),
+        });
+        let mut workers = JoinSet::new();
+        for _ in 0..worker_count {
+            let queue = Arc::clone(&queue);
+            workers.spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                let mut buffer = macos::Buffer::new();
+                while let Some(mut job) = queue.next() {
+                    let path = &job.directory.path;
+                    let children = &mut job.children;
+                    #[cfg(target_os = "macos")]
+                    let size = buffer.read_directory(path, children).unwrap_or_else(|| {
+                        children.clear();
+                        read_directory(path, children)
+                    });
+                    #[cfg(not(target_os = "macos"))]
+                    let size = read_directory(path, children);
+                    job.size = size;
+                }
+            });
+        }
+        while let Some(result) = workers.join_next().await {
+            result?;
+        }
+        let state = queue.state.lock().expect("directory queue lock poisoned");
+        for (entry, size) in entries.iter_mut().zip(&state.sizes) {
+            entry.size = *size;
+        }
     }
-    while let Some(result) = children.join_next().await {
-        size += result??;
-    }
-    Ok(size)
+
+    entries.extend(files.await?);
+    Ok(entries)
 }
 
-fn read_directory(path: &Path) -> (u128, Vec<PathBuf>) {
+struct Directory {
+    root: usize,
+    path: PathBuf,
+}
+
+struct DirectoryQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+struct QueueState {
+    pending: VecDeque<Directory>,
+    active: usize,
+    sizes: Vec<u128>,
+}
+
+impl DirectoryQueue {
+    fn next(&self) -> Option<ActiveDirectory<'_>> {
+        let state = self.state.lock().expect("directory queue lock poisoned");
+        // An active scan can still discover more work when the queue is empty.
+        let mut state = self
+            .ready
+            .wait_while(state, |state| state.pending.is_empty() && state.active > 0)
+            .expect("directory queue lock poisoned");
+        let directory = state.pending.pop_front()?;
+        state.active += 1;
+        Some(ActiveDirectory {
+            queue: self,
+            directory,
+            children: Vec::new(),
+            size: 0,
+        })
+    }
+}
+
+struct ActiveDirectory<'a> {
+    queue: &'a DirectoryQueue,
+    directory: Directory,
+    children: Vec<PathBuf>,
+    size: u128,
+}
+
+impl Drop for ActiveDirectory<'_> {
+    fn drop(&mut self) {
+        // Publish children before marking the parent done, even as a worker unwinds.
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .expect("directory queue lock poisoned");
+        let was_empty = state.pending.is_empty();
+        state
+            .pending
+            .extend(self.children.drain(..).map(|path| Directory {
+                root: self.directory.root,
+                path,
+            }));
+        state.sizes[self.directory.root] += self.size;
+        state.active -= 1;
+        if was_empty && (state.active == 0 || !state.pending.is_empty()) {
+            self.queue.ready.notify_all();
+        }
+    }
+}
+
+fn read_directory(path: &Path, directories: &mut Vec<PathBuf>) -> u128 {
     let mut size = 0;
-    let mut directories = Vec::new();
     let Ok(entries) = fs::read_dir(path) else {
-        return (size, directories);
+        return size;
     };
 
     for entry in entries.map_while(Result::ok) {
@@ -165,5 +250,5 @@ fn read_directory(path: &Path) -> (u128, Vec<PathBuf>) {
             size += u128::from(metadata.len());
         }
     }
-    (size, directories)
+    size
 }

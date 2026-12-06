@@ -154,6 +154,19 @@ fn collects_all_subfolders_in_a_wide_tree() {
 }
 
 #[test]
+fn counts_every_entry_in_a_large_directory() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path().join("tree/subdir")).unwrap();
+    for index in 0..2048 {
+        fixture.file(&format!("tree/file-{index:04}"), index + 1);
+    }
+    fixture.file("tree/subdir/data", 40);
+    symlink("missing", fixture.path().join("tree/link")).unwrap();
+
+    assert_eq!(fixture.stdout(&[]), b"2098223 tree/\n2098223 total\n");
+}
+
+#[test]
 fn keeps_equal_sizes_in_root_directory_order() {
     let fixture = Fixture::new();
     fixture.file("file", 4);

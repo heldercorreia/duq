@@ -7,4 +7,7 @@ license = "MIT"
 description = "A command-line tool for querying disk usage"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
